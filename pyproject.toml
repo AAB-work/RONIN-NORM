@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=80", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ronin-norm"
+version = "0.1.0"
+description = "Document clustering service for large regulatory issue lists."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "fastapi>=0.115",
+  "httpx>=0.28",
+  "orjson>=3.10",
+  "pydantic>=2.10",
+  "pypdf>=5.4",
+  "python-docx>=1.1",
+  "python-dotenv>=1.0",
+  "python-multipart>=0.0.9",
+  "typer>=0.16",
+  "uvicorn>=0.32",
+]
+
+[project.scripts]
+ronin-norm = "ronin_norm.cli:app"
+ronin-norm-service = "ronin_norm.service:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
