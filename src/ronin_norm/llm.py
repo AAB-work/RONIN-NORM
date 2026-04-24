@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Protocol
 
@@ -10,7 +9,9 @@ from pydantic import BaseModel, Field
 from ronin_norm.schemas import ClusterDecision, ClusterSummary, IssueCandidate, NormalizedIssue
 
 
-JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(?P<body>[\[{].*[\]}])\s*```", re.DOTALL)
+FENCED_BLOCK_RE = re.compile(r"^\s*```(?:\w+)?\s*(?P<body>.*?)\s*```\s*$", re.DOTALL)
+ISSUE_HEADER_RE = re.compile(r"^\[(?P<issue_id>[^\]]+)\]\s*$")
+TAG_LINE_RE = re.compile(r"^(?P<key>[A-Z_]+):\s*(?P<value>.*)$")
 
 
 class LLMSettings(BaseModel):
@@ -48,43 +49,37 @@ class VLLMNormLLM:
     async def normalize_issues(self, issues: list[IssueCandidate]) -> list[NormalizedIssue]:
         system_prompt = (
             "Ты нормализуешь претензии из регуляторного документа. "
-            "Для каждого пункта верни строго один объект JSON. "
+            "Для каждого пункта верни компактный текстовый блок без JSON. "
             "Сохраняй смысл, но убирай второстепенные детали, номера, даты и повторяющиеся формулировки. "
             "Выдели корневую причину так, чтобы похожие претензии можно было группировать вместе. "
             "Не выдумывай факты и не объединяй разные пункты."
         )
-        payload = {
-            "issues": [
-                {
-                    "issue_id": issue.issue_id,
-                    "source_ref": issue.source_ref,
-                    "raw_text": issue.raw_text[:1800],
-                }
-                for issue in issues
-            ]
-        }
         user_prompt = (
-            "Верни JSON-объект вида "
-            '{"issues":[{"issue_id":"...","short_name":"...","reason":"...","description":"...","keywords":["..."]}]}.\n'
+            "Верни блок для каждого issue строго в таком формате:\n"
+            "[issue-id]\n"
+            "SHORT_NAME: ...\n"
+            "FINAL: ...\n"
+            "DESCRIPTION: ...\n"
+            "KEYWORDS: слово 1; слово 2; слово 3\n"
+            "EDITS:\n"
+            "- DEL: ...\n"
+            "- REPL: старое => новое\n\n"
             "Правила:\n"
-            "1. short_name = 4-10 слов, без номеров и цитат.\n"
-            "2. reason = короткая формулировка причины повторяемой проблемы.\n"
-            "3. description = 1-2 предложения о сути нарушения.\n"
-            "4. keywords = 3-8 ключевых слов или фраз.\n"
-            "5. issue_id должен полностью совпасть с входным.\n\n"
-            f"{json.dumps(payload, ensure_ascii=False)}"
+            "1. SHORT_NAME = 4-10 слов, без номеров и цитат.\n"
+            "2. FINAL = короткая формулировка повторяемой корневой причины.\n"
+            "3. DESCRIPTION = 1-2 предложения о сути нарушения.\n"
+            "4. KEYWORDS = 3-8 ключевых слов или фраз через ';'.\n"
+            "5. EDITS должны содержать только точечные удаления/замены, без переписывания всего текста.\n"
+            "6. Не используй JSON, markdown-таблицы и пояснения вне блоков.\n\n"
+            "Входные пункты:\n"
+            f"{_render_issue_batch(issues)}"
         )
-        raw = await self._chat_json(system_prompt, user_prompt, max_tokens=max(self.settings.max_tokens, 1800))
-        rows = raw.get("issues") if isinstance(raw, dict) else None
-        if not isinstance(rows, list):
-            return [self._fallback_issue(issue) for issue in issues]
+        raw = await self._chat_text(system_prompt, user_prompt, max_tokens=max(self.settings.max_tokens, 1800))
+        rows = parse_normalization_response(raw)
         normalized_by_id: dict[str, NormalizedIssue] = {}
         for issue in issues:
             normalized_by_id[issue.issue_id] = self._fallback_issue(issue)
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            issue_id = str(row.get("issue_id") or "").strip()
+        for issue_id, row in rows.items():
             if issue_id not in normalized_by_id:
                 continue
             fallback = normalized_by_id[issue_id]
@@ -92,10 +87,10 @@ class VLLMNormLLM:
                 issue_id=issue_id,
                 source_ref=fallback.source_ref,
                 raw_text=fallback.raw_text,
-                short_name=_clean_field(row.get("short_name")) or fallback.short_name,
-                reason=_clean_field(row.get("reason")) or fallback.reason,
-                description=_clean_field(row.get("description")) or fallback.description,
-                keywords=_clean_keywords(row.get("keywords")) or fallback.keywords,
+                short_name=_clean_field(row.get("SHORT_NAME")) or fallback.short_name,
+                reason=_clean_field(row.get("FINAL")) or fallback.reason,
+                description=_clean_field(row.get("DESCRIPTION")) or fallback.description,
+                keywords=_parse_keywords_line(row.get("KEYWORDS")) or fallback.keywords,
             )
         return [normalized_by_id[issue.issue_id] for issue in issues]
 
@@ -110,44 +105,26 @@ class VLLMNormLLM:
             "Если причина новая, создай новый кластер. "
             "Нельзя выбирать кластер только по общим словам вроде 'контроль', 'документ', 'процедура'."
         )
-        payload = {
-            "issue": {
-                "issue_id": issue.issue_id,
-                "short_name": issue.short_name,
-                "reason": issue.reason,
-                "description": issue.description,
-                "keywords": issue.keywords,
-            },
-            "candidates": [candidate.model_dump() for candidate in candidates],
-        }
         user_prompt = (
-            "Верни только JSON-объект вида "
-            '{"action":"assign","cluster_id":"cluster-0001","rationale":"..."} '
-            "или "
-            '{"action":"create","title":"...","description":"...","keywords":["..."],"rationale":"..."}.\n'
+            "Верни только один из двух вариантов ниже.\n\n"
+            "Вариант 1:\n"
+            "ASSIGN: cluster-0001\n"
+            "RATIONALE: ...\n\n"
+            "Вариант 2:\n"
+            "CREATE\n"
+            "TITLE: ...\n"
+            "DESCRIPTION: ...\n"
+            "KEYWORDS: слово 1; слово 2; слово 3\n"
+            "RATIONALE: ...\n\n"
             "assign используй только если причина действительно та же. "
-            "Если сомневаешься, создавай новый кластер.\n\n"
-            f"{json.dumps(payload, ensure_ascii=False)}"
+            "Если сомневаешься, создавай новый кластер. Не используй JSON.\n\n"
+            "Новый пункт:\n"
+            f"{_render_issue_for_choice(issue)}\n\n"
+            "Кандидаты:\n"
+            f"{_render_cluster_candidates(candidates)}"
         )
-        raw = await self._chat_json(system_prompt, user_prompt, max_tokens=700)
-        if not isinstance(raw, dict):
-            return ClusterDecision(action="create", title=issue.short_name, description=issue.reason, keywords=issue.keywords)
-        action = str(raw.get("action") or "").strip().casefold()
-        if action == "assign":
-            cluster_id = _clean_field(raw.get("cluster_id"))
-            if cluster_id:
-                return ClusterDecision(
-                    action="assign",
-                    cluster_id=cluster_id,
-                    rationale=_clean_field(raw.get("rationale")),
-                )
-        return ClusterDecision(
-            action="create",
-            title=_clean_field(raw.get("title")) or issue.short_name,
-            description=_clean_field(raw.get("description")) or issue.reason,
-            keywords=_clean_keywords(raw.get("keywords")) or issue.keywords,
-            rationale=_clean_field(raw.get("rationale")),
-        )
+        raw = await self._chat_text(system_prompt, user_prompt, max_tokens=700)
+        return parse_cluster_decision_response(raw, issue)
 
     async def should_merge_clusters(
         self,
@@ -158,15 +135,20 @@ class VLLMNormLLM:
             "Ты проверяешь, являются ли два кластера одной и той же корневой причиной. "
             "Смотри на смысл причины, а не на общую бюрократическую лексику."
         )
-        payload = {"left": left.model_dump(), "right": right.model_dump()}
         user_prompt = (
-            'Верни только JSON-объект {"merge": true} или {"merge": false}.\n\n'
-            f"{json.dumps(payload, ensure_ascii=False)}"
+            "Верни только одну строку:\n"
+            "MERGE: yes\n"
+            "или\n"
+            "MERGE: no\n\n"
+            "Левый кластер:\n"
+            f"{_render_cluster_candidate(left)}\n\n"
+            "Правый кластер:\n"
+            f"{_render_cluster_candidate(right)}"
         )
-        raw = await self._chat_json(system_prompt, user_prompt, max_tokens=200)
-        return bool(isinstance(raw, dict) and raw.get("merge") is True)
+        raw = await self._chat_text(system_prompt, user_prompt, max_tokens=200)
+        return parse_merge_decision_response(raw)
 
-    async def _chat_json(self, system_prompt: str, user_prompt: str, max_tokens: int | None = None) -> Any:
+    async def _chat_text(self, system_prompt: str, user_prompt: str, max_tokens: int | None = None) -> str:
         url = f"{self.settings.base_url.rstrip('/')}/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
@@ -184,8 +166,14 @@ class VLLMNormLLM:
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json()
-        content = data["choices"][0]["message"]["content"]
-        return parse_json_response(content)
+        message = data["choices"][0]["message"]
+        content = _message_content_to_text(message.get("content"))
+        if not content:
+            raise ValueError(
+                "Model returned empty content instead of text protocol: "
+                f"{repr(message)[:400]}"
+            )
+        return content
 
     def _fallback_issue(self, issue: IssueCandidate) -> NormalizedIssue:
         compact = " ".join(issue.raw_text.split())
@@ -203,51 +191,90 @@ class VLLMNormLLM:
         )
 
 
-def parse_json_response(content: str) -> Any:
-    stripped = content.strip()
-    fenced = JSON_BLOCK_RE.search(stripped)
-    if fenced:
-        stripped = fenced.group("body").strip()
-    for candidate in (stripped, _extract_json_object(stripped)):
-        if not candidate:
+def parse_normalization_response(content: Any) -> dict[str, dict[str, str]]:
+    stripped = _normalize_response_text(content)
+    rows: dict[str, dict[str, str]] = {}
+    current_issue_id: str | None = None
+    current_fields: dict[str, str] = {}
+
+    def flush() -> None:
+        nonlocal current_issue_id, current_fields
+        if current_issue_id:
+            rows[current_issue_id] = dict(current_fields)
+
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        try:
-            return json.loads(candidate)
-        except json.JSONDecodeError:
+        header = ISSUE_HEADER_RE.match(line)
+        if header:
+            flush()
+            current_issue_id = header.group("issue_id").strip()
+            current_fields = {}
             continue
-    raise ValueError(f"Model did not return valid JSON: {content[:400]}")
+        if current_issue_id is None:
+            continue
+        match = TAG_LINE_RE.match(line)
+        if not match:
+            continue
+        key = match.group("key").strip().upper()
+        value = match.group("value").strip()
+        current_fields[key] = value
+    flush()
+    return rows
 
 
-def _extract_json_object(text: str) -> str | None:
-    start_positions = [pos for pos in (text.find("{"), text.find("[")) if pos >= 0]
-    if not start_positions:
-        return None
-    start = min(start_positions)
-    opening = text[start]
-    closing = "}" if opening == "{" else "]"
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if escaped:
-            escaped = False
+def parse_cluster_decision_response(content: Any, issue: NormalizedIssue) -> ClusterDecision:
+    stripped = _normalize_response_text(content)
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    mode: str | None = None
+    fields: dict[str, str] = {}
+
+    for line in lines:
+        upper = line.upper()
+        if upper.startswith("ASSIGN"):
+            mode = "assign"
+            cluster_id = _extract_value_after_prefix(line, "ASSIGN")
+            if cluster_id:
+                fields["CLUSTER_ID"] = cluster_id
             continue
-        if char == "\\":
-            escaped = True
+        if upper == "CREATE" or upper.startswith("CREATE:"):
+            mode = "create"
             continue
-        if char == '"':
-            in_string = not in_string
+        match = TAG_LINE_RE.match(line)
+        if not match:
             continue
-        if in_string:
+        fields[match.group("key").strip().upper()] = match.group("value").strip()
+
+    if mode == "assign":
+        cluster_id = _clean_field(fields.get("CLUSTER_ID"))
+        if cluster_id:
+            return ClusterDecision(
+                action="assign",
+                cluster_id=cluster_id,
+                rationale=_clean_field(fields.get("RATIONALE")),
+            )
+
+    return ClusterDecision(
+        action="create",
+        title=_clean_field(fields.get("TITLE")) or issue.short_name,
+        description=_clean_field(fields.get("DESCRIPTION")) or issue.reason,
+        keywords=_parse_keywords_line(fields.get("KEYWORDS")) or issue.keywords,
+        rationale=_clean_field(fields.get("RATIONALE")),
+    )
+
+
+def parse_merge_decision_response(content: Any) -> bool:
+    stripped = _normalize_response_text(content)
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        if char == opening:
-            depth += 1
-        elif char == closing:
-            depth -= 1
-            if depth == 0:
-                return text[start : index + 1]
-    return None
+        upper = line.upper()
+        if upper.startswith("MERGE"):
+            value = _extract_value_after_prefix(line, "MERGE")
+            return _parse_yes_no(value)
+    raise ValueError(f"Model did not return MERGE decision: {stripped[:400]}")
 
 
 def _clean_field(value: Any) -> str | None:
@@ -257,11 +284,35 @@ def _clean_field(value: Any) -> str | None:
     return text or None
 
 
-def _clean_keywords(value: Any) -> list[str]:
-    if not isinstance(value, list):
+def _message_content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    parts.append(text)
+                continue
+            if not isinstance(item, dict):
+                continue
+            text = _clean_field(item.get("text"))
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _parse_keywords_line(value: Any) -> list[str]:
+    if value is None:
         return []
+    if isinstance(value, list):
+        raw_items = value
+    else:
+        raw_items = re.split(r"[;,]", str(value))
     result: list[str] = []
-    for item in value:
+    for item in raw_items:
         keyword = _clean_field(item)
         if keyword and keyword not in result:
             result.append(keyword)
@@ -277,3 +328,75 @@ def _keywords_from_text(text: str) -> list[str]:
         if len(result) >= 6:
             break
     return result
+
+
+def _normalize_response_text(content: Any) -> str:
+    if content is None:
+        raise ValueError("Model returned empty content instead of text protocol.")
+    if not isinstance(content, str):
+        raise ValueError(f"Model returned non-text payload: {type(content).__name__}")
+    stripped = content.strip()
+    if not stripped:
+        raise ValueError("Model returned empty content instead of text protocol.")
+    fenced = FENCED_BLOCK_RE.match(stripped)
+    if fenced:
+        stripped = fenced.group("body").strip()
+    return stripped
+
+
+def _extract_value_after_prefix(line: str, prefix: str) -> str | None:
+    raw = line[len(prefix) :].strip()
+    if raw.startswith(":"):
+        raw = raw[1:].strip()
+    return _clean_field(raw)
+
+
+def _parse_yes_no(value: Any) -> bool:
+    text = (_clean_field(value) or "").casefold()
+    if text in {"yes", "y", "true", "1", "merge"}:
+        return True
+    if text in {"no", "n", "false", "0", "keep_separate"}:
+        return False
+    raise ValueError(f"Unsupported yes/no value: {value}")
+
+
+def _render_issue_batch(issues: list[IssueCandidate]) -> str:
+    return "\n\n".join(_render_issue_prompt(issue) for issue in issues)
+
+
+def _render_issue_prompt(issue: IssueCandidate) -> str:
+    return (
+        f"[{issue.issue_id}]\n"
+        f"SOURCE_REF: {issue.source_ref or '-'}\n"
+        "TEXT:\n"
+        f"{issue.raw_text[:1800].strip()}\n"
+        "<<<END_ISSUE>>>"
+    )
+
+
+def _render_issue_for_choice(issue: NormalizedIssue) -> str:
+    keywords = "; ".join(issue.keywords) if issue.keywords else "-"
+    return (
+        f"ISSUE_ID: {issue.issue_id}\n"
+        f"SHORT_NAME: {issue.short_name}\n"
+        f"REASON: {issue.reason}\n"
+        f"DESCRIPTION: {issue.description}\n"
+        f"KEYWORDS: {keywords}"
+    )
+
+
+def _render_cluster_candidates(candidates: list[ClusterSummary]) -> str:
+    return "\n\n".join(_render_cluster_candidate(candidate) for candidate in candidates)
+
+
+def _render_cluster_candidate(candidate: ClusterSummary) -> str:
+    keywords = "; ".join(candidate.keywords) if candidate.keywords else "-"
+    examples = "; ".join(candidate.examples[:3]) if candidate.examples else "-"
+    return (
+        f"[{candidate.cluster_id}]\n"
+        f"TITLE: {candidate.title}\n"
+        f"DESCRIPTION: {candidate.description}\n"
+        f"KEYWORDS: {keywords}\n"
+        f"EXAMPLES: {examples}\n"
+        f"COUNT: {len(candidate.issue_ids)}"
+    )

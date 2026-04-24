@@ -153,11 +153,13 @@ class IncrementalClusterer:
     ) -> ClusterState:
         cluster_id = f"cluster-{self._next_index:04d}"
         self._next_index += 1
-        title = (decision.title if decision and decision.title else issue.short_name).strip()
-        description = (
-            decision.description if decision and decision.description else issue.reason or issue.description
-        ).strip()
-        keywords = decision.keywords if decision and decision.keywords else issue.keywords
+        title = _safe_text(decision.title if decision else None, fallback=issue.short_name, default=f"Кластер {cluster_id}")
+        description = _safe_text(
+            decision.description if decision else None,
+            fallback=issue.reason or issue.description,
+            default=title,
+        )
+        keywords = _normalize_keywords(decision.keywords if decision and decision.keywords else issue.keywords)
         summary = ClusterSummary(
             cluster_id=cluster_id,
             title=title,
@@ -312,3 +314,24 @@ def _cosine_similarity(left: dict[str, float], right: dict[str, float]) -> float
     if left_norm == 0 or right_norm == 0:
         return 0.0
     return dot / (left_norm * right_norm)
+
+
+def _safe_text(value: object, fallback: object = "", default: str = "") -> str:
+    for candidate in (value, fallback, default):
+        if candidate is None:
+            continue
+        text = str(candidate).strip()
+        if text:
+            return text
+    return ""
+
+
+def _normalize_keywords(values: list[object] | None) -> list[str]:
+    if not values:
+        return []
+    normalized: list[str] = []
+    for value in values:
+        text = _safe_text(value)
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized

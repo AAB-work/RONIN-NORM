@@ -32,6 +32,10 @@ class Pipe:
             default=800000,
             description="Maximum raw message text passed to the service when no file is attached.",
         )
+        PREFER_RAW_UPLOAD: bool = Field(
+            default=True,
+            description="If the original uploaded file is available, send it to the backend instead of extracted text.",
+        )
 
     def __init__(self) -> None:
         self.valves = self.Valves()
@@ -78,18 +82,23 @@ class Pipe:
 
         await _emit_status(__event_emitter__, "analyzing", "Отправляю документ в RONIN NORM")
         timeout = None if self.valves.TIMEOUT_SECONDS <= 0 else httpx.Timeout(self.valves.TIMEOUT_SECONDS)
+        use_upload = _should_send_raw_upload(
+            upload_path=upload_path,
+            text=text,
+            prefer_raw_upload=self.valves.PREFER_RAW_UPLOAD,
+        )
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                if text.strip():
-                    response = await client.post(
-                        self.valves.RONIN_NORM_API_URL,
-                        json={"text": text, "filename": filename},
-                    )
-                else:
+                if use_upload:
                     content_type = mimetypes.guess_type(upload_path.name)[0] or "application/octet-stream"
                     response = await client.post(
                         self.valves.RONIN_NORM_API_URL.rstrip("/") + "-upload",
                         files={"file": (filename or upload_path.name, upload_path.read_bytes(), content_type)},
+                    )
+                else:
+                    response = await client.post(
+                        self.valves.RONIN_NORM_API_URL,
+                        json={"text": text, "filename": filename},
                     )
                 response.raise_for_status()
                 data = response.json()
@@ -149,6 +158,14 @@ def _extract_filename(file_item: dict) -> str | None:
         or ((file_item.get("file") or {}).get("filename"))
         or ((file_item.get("file") or {}).get("meta") or {}).get("name")
     )
+
+
+def _should_send_raw_upload(upload_path: Path | None, text: str, prefer_raw_upload: bool) -> bool:
+    if upload_path is None:
+        return False
+    if prefer_raw_upload:
+        return True
+    return not text.strip()
 
 
 def _latest_user_text(messages: list[dict]) -> str:
