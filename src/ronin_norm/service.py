@@ -5,17 +5,17 @@ import os
 from pathlib import Path
 import tempfile
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 import uvicorn
 
+from ronin_norm.config import load_project_env
 from ronin_norm.document import load_document
 from ronin_norm.llm import LLMSettings, VLLMNormLLM
 from ronin_norm.pipeline import NormAnalyzer, PipelineSettings
 from ronin_norm.schemas import AnalyzeRequest, AnalyzeResponse, SourceDocument
 
 
-load_dotenv()
+load_project_env()
 
 
 @dataclass(slots=True)
@@ -26,6 +26,7 @@ class ServiceSettings:
     llm_model: str = "llm-model"
     llm_api_key: str | None = None
     llm_timeout_seconds: float = 180.0
+    llm_disable_thinking: bool = True
     batch_size: int = 12
     max_issue_chars: int = 1800
 
@@ -38,6 +39,7 @@ class ServiceSettings:
             llm_model=os.getenv("RONIN_NORM_LLM_MODEL", "llm-model"),
             llm_api_key=os.getenv("RONIN_NORM_LLM_API_KEY") or None,
             llm_timeout_seconds=float(os.getenv("RONIN_NORM_LLM_TIMEOUT", "180")),
+            llm_disable_thinking=os.getenv("RONIN_NORM_LLM_DISABLE_THINKING", "1").strip().lower() not in {"0", "false", "no"},
             batch_size=int(os.getenv("RONIN_NORM_BATCH_SIZE", "12")),
             max_issue_chars=int(os.getenv("RONIN_NORM_MAX_ISSUE_CHARS", "1800")),
         )
@@ -51,6 +53,7 @@ def create_app(settings: ServiceSettings | None = None) -> FastAPI:
             model=service_settings.llm_model,
             api_key=service_settings.llm_api_key,
             timeout_seconds=service_settings.llm_timeout_seconds,
+            disable_thinking=service_settings.llm_disable_thinking,
         )
     )
     analyzer = NormAnalyzer(

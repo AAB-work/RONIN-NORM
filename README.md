@@ -32,6 +32,9 @@ source .venv/bin/activate
 pip install -e .
 ```
 
+Постоянные настройки backend теперь удобно хранить в корневом `.env`.
+В репозитории есть шаблон [`.env.example`](/Users/archon/Desktop/Projects/RONIN/RONIN-NORM/.env.example), а локальный [`.env`](/Users/archon/Desktop/Projects/RONIN/RONIN-NORM/.env) уже добавлен в `.gitignore`, чтобы переменные не приходилось выставлять заново в каждой shell-сессии.
+
 Если `vLLM` уже поднят локально и отдает OpenAI-compatible API на `http://127.0.0.1:8000`, то CLI можно запускать так:
 
 ```bash
@@ -88,8 +91,15 @@ Pipe по умолчанию предпочитает исходный файл 
 - `RONIN_NORM_LLM_MODEL`
 - `RONIN_NORM_LLM_API_KEY`
 - `RONIN_NORM_LLM_TIMEOUT`
+- `RONIN_NORM_LLM_DISABLE_THINKING`
 - `RONIN_NORM_BATCH_SIZE`
 - `RONIN_NORM_MAX_ISSUE_CHARS`
+
+Приоритет загрузки такой:
+
+1. Если задан `RONIN_NORM_ENV_FILE`, загружается указанный файл.
+2. Иначе читается корневой `.env`.
+3. Затем поверх него, если существует, применяется `.env.local`.
 
 ## Структура проекта
 

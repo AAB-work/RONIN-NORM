@@ -21,6 +21,7 @@ class LLMSettings(BaseModel):
     timeout_seconds: float = 180.0
     temperature: float = 0.0
     max_tokens: int = 1400
+    disable_thinking: bool = True
 
 
 class NormLLM(Protocol):
@@ -153,7 +154,44 @@ class VLLMNormLLM:
         headers = {"Content-Type": "application/json"}
         if self.settings.api_key:
             headers["Authorization"] = f"Bearer {self.settings.api_key}"
-        payload = {
+        payload = self._build_chat_payload(system_prompt, user_prompt, max_tokens=max_tokens)
+        async with httpx.AsyncClient(timeout=self.settings.timeout_seconds) as client:
+            message = await self._post_chat(client, url, headers, payload)
+            content = _message_content_to_text(message.get("content"))
+            reasoning = _message_content_to_text(
+                message.get("reasoning") or message.get("reasoning_content")
+            )
+            if content:
+                return content
+            if reasoning:
+                retry_payload = self._build_chat_payload(
+                    system_prompt,
+                    user_prompt,
+                    max_tokens=max_tokens,
+                    force_disable_thinking=True,
+                )
+                retry_message = await self._post_chat(client, url, headers, retry_payload)
+                retry_content = _message_content_to_text(retry_message.get("content"))
+                if retry_content:
+                    return retry_content
+                raise ValueError(
+                    "Model returned reasoning without final content. "
+                    "Disable thinking mode in vLLM with chat_template_kwargs "
+                    "or server default chat template kwargs."
+                )
+        raise ValueError(
+            "Model returned empty content instead of text protocol."
+        )
+
+    def _build_chat_payload(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int | None = None,
+        force_disable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "model": self.settings.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -162,18 +200,25 @@ class VLLMNormLLM:
             "temperature": self.settings.temperature,
             "max_tokens": max_tokens or self.settings.max_tokens,
         }
-        async with httpx.AsyncClient(timeout=self.settings.timeout_seconds) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-        message = data["choices"][0]["message"]
-        content = _message_content_to_text(message.get("content"))
-        if not content:
-            raise ValueError(
-                "Model returned empty content instead of text protocol: "
-                f"{repr(message)[:400]}"
-            )
-        return content
+        chat_template_kwargs = _chat_template_kwargs(
+            disable_thinking=self.settings.disable_thinking or force_disable_thinking,
+            force_disable_thinking=force_disable_thinking,
+        )
+        if chat_template_kwargs:
+            payload["chat_template_kwargs"] = chat_template_kwargs
+        return payload
+
+    async def _post_chat(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        response = await client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+        return data["choices"][0]["message"]
 
     def _fallback_issue(self, issue: IssueCandidate) -> NormalizedIssue:
         compact = " ".join(issue.raw_text.split())
@@ -358,6 +403,15 @@ def _parse_yes_no(value: Any) -> bool:
     if text in {"no", "n", "false", "0", "keep_separate"}:
         return False
     raise ValueError(f"Unsupported yes/no value: {value}")
+
+
+def _chat_template_kwargs(*, disable_thinking: bool, force_disable_thinking: bool) -> dict[str, bool] | None:
+    if not disable_thinking and not force_disable_thinking:
+        return None
+    return {
+        "enable_thinking": False,
+        "thinking": False,
+    }
 
 
 def _render_issue_batch(issues: list[IssueCandidate]) -> str:
